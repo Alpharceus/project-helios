@@ -26,9 +26,11 @@ install, no Electron. Measured cost: ~0.1 % of total CPU and ~75 MB RAM.
 
 - Always-on-top overlay: never steals focus, hidden from Alt-Tab, drag it
   anywhere, position and chosen monitor are remembered
-- CPU and GPU temperature **and load %**, a RAM row, and every real fan with
-  rpm **and % of its observed maximum** (self-calibrating — maxes are learned
-  and persisted)
+- CPU and GPU temperature **and load %**, a RAM row, and the four fitted
+  motherboard fans plus the GPU fans with rpm **and % of observed maximum**
+  (self-calibrating — maxes are learned and persisted). A motherboard fan turns
+  red, with a timer, after a full minute without a valid reading, or after
+  about 20 s if it alone reads 0
 - Temperature alerts: overlay text turns red at the threshold, plus an
   optional topmost popup with sound — fired once per over-temp episode
   (re-arms 5 °C below the limit), not spammed
@@ -46,9 +48,13 @@ Ryzen 7 9800X3D · RTX 5070 Ti · ASUS X870 MAX GAMING WIFI7 (Nuvoton NCT6701D
 SuperIO) · triple monitors, overlay on a portrait side panel · 2× RGB DDR5
 sticks and the board's Aura controller driven through OpenRGB.
 
-Fan-header names are generic on Nuvoton chips; the mapping of header → label
-(e.g. "Fan #7" → "AIO Pump" on my board) is one obvious function
-(`FriendlyFanName`) at the top of the source — edit to taste.
+Fan-header names are generic on Nuvoton chips. On my board "Fan #2", "#5",
+"#4" and "#7" show as CPU Fan, CPU Opt Fan, Case Fans and AIO Pump; the three
+empty headers are hidden. A single bad read holds the last rpm with a "?", and
+after a minute at 0 the row reads `0 rpm` with how long it has been there. A
+fan that reads exactly 0 twice while all the others read fine shows that after
+about 20 s. To change the mapping, edit `FriendlyFanName` and `KnownFans` in
+the source.
 
 ## GNOME edition (Linux)
 
@@ -93,7 +99,7 @@ DLLs you should fetch from their own sources.
 ```bat
 cd helios
 %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 ^
-  /out:build\TempMonitor.exe /win32manifest:src\app.manifest ^
+  /out:build\TempMonitor.exe /win32manifest:src\app.manifest /win32icon:src\helios.ico /resource:src\helios.ico,helios.ico ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /r:build\LibreHardwareMonitorLib.dll src\Program.cs
 ```

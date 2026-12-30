@@ -3,3 +3,6 @@ build/
 
 # personal build/diagnostics diary
 memory dump.md
+
+# orchestration workspace
+.workers/

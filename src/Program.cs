@@ -32,9 +32,24 @@ namespace TempMonitor
                 return;
             GC.KeepAlive(mutex);
 
+            // Without these an unhandled exception kills the process with no
+            // trace in error.txt.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { LogCrash("UI thread", e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { LogCrash("fatal", e.ExceptionObject); };
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new OverlayForm());
+        }
+
+        private static void LogCrash(string where, object ex)
+        {
+            try
+            {
+                Log.Append("error.txt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + where + "] " + ex, true);
+            }
+            catch { }
         }
     }
 
@@ -85,6 +100,34 @@ namespace TempMonitor
             return fallback;
         }
 
+        // Drops learned fanmax.* values above the sanity caps (older builds
+        // learned garbage such as 58695 / 175953 rpm) and keys for fans that
+        // are no longer shown. Returns true if any value was removed.
+        public bool RemoveBadFanMax()
+        {
+            const string prefix = "fanmax.";
+            List<string> bad = new List<string>();
+            foreach (KeyValuePair<string, string> kv in _values)
+            {
+                if (!kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string name = kv.Key.Substring(prefix.Length);
+                if (!name.StartsWith("GPU", StringComparison.Ordinal) &&
+                    Array.IndexOf(SensorReader.KnownFans, name) < 0)
+                {
+                    bad.Add(kv.Key);
+                    continue;
+                }
+                long v;
+                if (long.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) &&
+                    v > SensorReader.FanCap(name))
+                    bad.Add(kv.Key);
+            }
+            foreach (string k in bad)
+                _values.Remove(k);
+            return bad.Count > 0;
+        }
+
         public string GetString(string key, string fallback)
         {
             string s;
@@ -108,6 +151,155 @@ namespace TempMonitor
         public float? RamUsedGb;
         public List<KeyValuePair<string, int>> Fans = new List<KeyValuePair<string, int>>();
         public string Error;
+        public int MbSeq;        // count of motherboard fan refreshes (ok or failed) at snapshot time
+        public bool MbFailed;    // the latest motherboard refresh threw
+        public string MbRaw;     // every motherboard fan channel unfiltered, or "fail"
+        public List<string> MbZero = new List<string>(); // known fans reading exactly 0
+    }
+
+    // Monotonic milliseconds (immune to wall-clock jumps and sleep/resume).
+    internal static class Clock
+    {
+        private static readonly Stopwatch Sw = Stopwatch.StartNew();
+        public static long Ms { get { return Sw.ElapsedMilliseconds; } }
+    }
+
+    // Best-effort append-only logs under %APPDATA%\TempMonitor. Never throws.
+    internal static class Log
+    {
+        private const long MaxBytes = 5L * 1024 * 1024;
+
+        public static void Append(string file, string line, bool rotate)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TempMonitor");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, file);
+                if (rotate)
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > MaxBytes)
+                    {
+                        string old = Path.Combine(dir, Path.GetFileNameWithoutExtension(file) + ".1" + Path.GetExtension(file));
+                        if (File.Exists(old))
+                            File.Delete(old);
+                        File.Move(path, old);
+                    }
+                }
+                File.AppendAllText(path, line + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
+    // ---------------------------------------------------------- fan tracker
+    // About 1% of motherboard fan reads are bad (all zero, or junk), so the
+    // overlay holds the last good rpm and only calls a fan stopped once it has
+    // had no valid reading for a full minute, or sooner when it reads exactly 0
+    // while every other fan reads fine. The time is always passed in.
+    internal sealed class FanTracker
+    {
+        public const long HoldMs = 60000;
+        public const int HoldReads = 3;
+        public const int IsolatedReads = 2;
+
+        public enum FanState { Ok, Checking, Stopped }
+
+        public sealed class FanRow
+        {
+            public string Name;
+            public int Rpm;        // -1 = never had a valid reading
+            public FanState State;
+            public long ZeroMs;    // how long a Stopped fan has been at 0
+        }
+
+        private sealed class Track
+        {
+            public string Name;
+            public int LastGood = -1;
+            public long BadSinceMs = -1; // -1 = no bad streak running
+            public int BadCount;
+            public int IsolatedCount;    // lone exact zeros within the bad streak
+        }
+
+        private readonly List<Track> _tracks = new List<Track>();
+
+        public FanTracker(string[] names)
+        {
+            foreach (string name in names)
+            {
+                Track t = new Track();
+                t.Name = name;
+                _tracks.Add(t);
+            }
+        }
+
+        // Call once per motherboard refresh with the readings that passed FanSane
+        // and the names of the fans that read exactly 0.
+        public void Update(List<KeyValuePair<string, int>> valid, List<string> zero, long nowMs)
+        {
+            int[] rpms = new int[_tracks.Count];
+            int missing = 0;
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                foreach (KeyValuePair<string, int> f in valid)
+                    if (f.Key == _tracks[i].Name && f.Value > 0) { rpms[i] = f.Value; break; }
+                if (rpms[i] <= 0)
+                    missing++;
+            }
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                Track t = _tracks[i];
+                if (rpms[i] > 0)
+                {
+                    t.LastGood = rpms[i];
+                    t.BadSinceMs = -1;
+                    t.BadCount = 0;
+                    t.IsolatedCount = 0;
+                }
+                else
+                {
+                    if (t.BadSinceMs < 0) t.BadSinceMs = nowMs;
+                    t.BadCount++;
+                    if (missing == 1 && zero.Contains(t.Name))
+                        t.IsolatedCount++;
+                }
+            }
+        }
+
+        public List<FanRow> View(long nowMs)
+        {
+            List<FanRow> rows = new List<FanRow>();
+            foreach (Track t in _tracks)
+            {
+                FanRow row = new FanRow();
+                row.Name = t.Name;
+                row.Rpm = t.LastGood;
+                if (t.BadSinceMs < 0)
+                    row.State = t.LastGood < 0 ? FanState.Checking : FanState.Ok;
+                else if (t.IsolatedCount < IsolatedReads &&
+                    (nowMs - t.BadSinceMs < HoldMs || t.BadCount < HoldReads))
+                    row.State = FanState.Checking;
+                else
+                {
+                    row.State = FanState.Stopped;
+                    row.Rpm = 0;
+                    row.ZeroMs = nowMs - t.BadSinceMs;
+                }
+                rows.Add(row);
+            }
+            return rows;
+        }
+
+        // m:ss, or h:mm:ss from one hour up.
+        public static string FormatTimer(long ms)
+        {
+            long s = ms / 1000;
+            if (s >= 3600)
+                return string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}:{2:00}", s / 3600, s / 60 % 60, s % 60);
+            return string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}", s / 60, s % 60);
+        }
     }
 
     // ---------------------------------------------------------- sensor loop
@@ -122,12 +314,37 @@ namespace TempMonitor
         // instance always reads correctly). Workaround: motherboard fans are
         // read through a short-lived instance recreated on a slower cadence.
         private volatile List<KeyValuePair<string, int>> _mbFans = new List<KeyValuePair<string, int>>();
+        private volatile int _mbSeq; // bumped after every refresh, successful or not
+        private volatile bool _mbFailed;
+        private volatile string _mbRaw;
+        private volatile List<string> _mbZero = new List<string>();
+
+        // The motherboard fans actually fitted, in display order.
+        public static readonly string[] KnownFans = { "CPU Fan", "CPU Opt Fan", "Case Fans", "AIO Pump" };
+
+        // Readings above these are sensor garbage (seen: 58695, 175953 rpm).
+        // Real motherboard maxima are about 2096 (fans) and 3150 (pump).
+        public static int FanCap(string name)
+        {
+            if (name.StartsWith("GPU", StringComparison.Ordinal))
+                return 5000;
+            return name == "AIO Pump" ? 3450 : 2400;
+        }
+
+        private const int MbFanMin = 200; // lower motherboard readings are junk too
+
+        public static bool FanSane(string name, int rpm)
+        {
+            if (rpm > FanCap(name))
+                return false;
+            return name.StartsWith("GPU", StringComparison.Ordinal) || rpm >= MbFanMin;
+        }
 
         public SensorReader()
         {
             _thread = new Thread(Run);
             _thread.IsBackground = true;
-            _thread.Priority = ThreadPriority.BelowNormal;
+            _thread.Priority = ThreadPriority.Normal;
         }
 
         // Started explicitly after OnSnapshot is wired up, so an init error
@@ -181,6 +398,10 @@ namespace TempMonitor
                 Snapshot snap = new Snapshot();
                 try
                 {
+                    snap.MbSeq = _mbSeq;
+                    snap.MbFailed = _mbFailed;
+                    snap.MbRaw = _mbRaw;
+                    snap.MbZero = _mbZero;
                     snap.Fans.AddRange(_mbFans);
                     Read(computer, snap);
                 }
@@ -218,9 +439,7 @@ namespace TempMonitor
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TempMonitor");
-                File.AppendAllText(Path.Combine(dir, "error.txt"),
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + ex + Environment.NewLine);
+                Log.Append("error.txt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + ex, true);
             }
             catch { }
         }
@@ -314,19 +533,34 @@ namespace TempMonitor
                 mini.IsMotherboardEnabled = true;
                 mini.Open();
                 List<KeyValuePair<string, int>> fans = new List<KeyValuePair<string, int>>();
+                StringBuilder raw = new StringBuilder();
+                List<string> zero = new List<string>();
                 foreach (IHardware hw in mini.Hardware)
                 {
                     hw.Update();
-                    CollectFansInto(hw, fans);
+                    CollectFansInto(hw, fans, raw, zero);
                     foreach (IHardware sub in hw.SubHardware)
                     {
                         sub.Update();
-                        CollectFansInto(sub, fans);
+                        CollectFansInto(sub, fans, raw, zero);
                     }
                 }
                 _mbFans = fans;
+                _mbRaw = raw.ToString();
+                _mbZero = zero;
+                _mbFailed = false;
+                _mbSeq++;
             }
-            catch { }
+            catch
+            {
+                // Still advance: every known fan then counts as missing, so
+                // the alarm keeps evaluating instead of freezing on stale data.
+                _mbFans = new List<KeyValuePair<string, int>>();
+                _mbFailed = true;
+                _mbRaw = "fail";
+                _mbZero = new List<string>();
+                _mbSeq++;
+            }
             // Deliberately NOT calling mini.Close(): the library's kernel-driver
             // layer is a process-wide singleton and Close() tears it down for the
             // long-lived main instance too (CPU reads start throwing). Abandoned
@@ -334,26 +568,40 @@ namespace TempMonitor
             GC.KeepAlive(mini);
         }
 
-        private static void CollectFansInto(IHardware hw, List<KeyValuePair<string, int>> fans)
+        private static void CollectFansInto(IHardware hw, List<KeyValuePair<string, int>> fans,
+            StringBuilder raw, List<string> zero)
         {
             foreach (ISensor s in hw.Sensors)
             {
-                if (s.SensorType != SensorType.Fan || !s.Value.HasValue)
+                if (s.SensorType != SensorType.Fan)
+                    continue;
+                raw.Append(raw.Length > 0 ? "," : "").Append(s.Name.Replace("Fan ", "")).Append('=')
+                    .Append(s.Value.HasValue ? ((int)s.Value.Value).ToString(CultureInfo.InvariantCulture) : "n/a");
+                if (!s.Value.HasValue)
                     continue;
                 int rpm = (int)s.Value.Value;
-                if (rpm > 0 && fans.Count < 10)
-                    fans.Add(new KeyValuePair<string, int>(FriendlyFanName(s.Name), rpm));
+                string name = FriendlyFanName(s.Name);
+                if (name != null && s.Value.Value == 0f)
+                    zero.Add(name);
+                if (name != null && FanSane(name, rpm) && fans.Count < 16)
+                    fans.Add(new KeyValuePair<string, int>(name, rpm));
             }
         }
 
         // Header names for this board (ASUS X870 MAX GAMING WIFI7): the Nuvoton
-        // chip only reports generic indices; #7 was identified as the AIO pump
-        // by its rpm range. Adjust here if fans get replugged.
+        // chip only reports generic indices. #2 = CPU_FAN, #5 = CPU_OPT, #4 =
+        // chassis fan 3 (all four tower fans), #7 = AIO_PUMP; the other headers are empty and return
+        // null (not shown). Adjust here and in KnownFans if fans get replugged.
         private static string FriendlyFanName(string name)
         {
-            if (name == "Fan #7")
-                return "AIO Pump";
-            return name.Replace(" #", " ");
+            switch (name)
+            {
+                case "Fan #2": return "CPU Fan";
+                case "Fan #5": return "CPU Opt Fan";
+                case "Fan #4": return "Case Fans";
+                case "Fan #7": return "AIO Pump";
+                default: return null;
+            }
         }
 
         private static float? PickTemp(IHardware hw, float? current, string[] preferredNames)
@@ -386,17 +634,22 @@ namespace TempMonitor
             return result;
         }
 
-        private static void CollectFans(IHardware hw, Snapshot snap, string prefix, bool includeZero)
+        // GPU fans keep their sensor names and 0 rpm readings; anything else is
+        // limited to the known motherboard fans.
+        private static void CollectFans(IHardware hw, Snapshot snap, string prefix, bool isGpu)
         {
             foreach (ISensor s in hw.Sensors)
             {
                 if (s.SensorType != SensorType.Fan || !s.Value.HasValue)
                     continue;
                 int rpm = (int)s.Value.Value;
-                if (rpm <= 0 && !includeZero)
-                    continue; // unpopulated motherboard fan header
-                if (snap.Fans.Count < 10)
-                    snap.Fans.Add(new KeyValuePair<string, int>(prefix + s.Name, rpm));
+                string name = isGpu ? prefix + s.Name : FriendlyFanName(s.Name);
+                if (name == null)
+                    continue; // empty motherboard fan header
+                if (!FanSane(name, rpm))
+                    continue; // impossible reading
+                if (snap.Fans.Count < 16)
+                    snap.Fans.Add(new KeyValuePair<string, int>(name, rpm));
             }
         }
 
@@ -491,16 +744,73 @@ namespace TempMonitor
             catch { return null; }
         }
 
+        // Every OpenRGB launch runs a full ~7 s device detection that probes the
+        // motherboard SMBus and the GPU's I2C bus. Killing it mid-detection (the
+        // old behaviour) or launching it often is suspected of wedging the fan
+        // controllers, so: never kill, never overlap, at most one launch per
+        // MinLaunchGapSeconds, and none while a fan alarm is active. The latest
+        // requested args are held as pending and launched by Pump().
+        private const int MinLaunchGapSeconds = 120;
+        private static string _pendingArgs;
+        private static long _lastLaunchMs;
+        private static bool _launchedOnce;
+
+        public static volatile bool Suppressed; // set while a fan-stop alarm is active
+        public static string Context = "";      // extra text for rgb.log (EMA temps)
+
         private static void Run(string args)
+        {
+            _pendingArgs = args; // latest request wins
+            Pump();
+        }
+
+        public static void ClearPending()
+        {
+            _pendingArgs = null;
+        }
+
+        private static bool OpenRgbRunning()
+        {
+            Process[] procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName("OpenRGB");
+                return procs.Length > 0;
+            }
+            catch { return true; } // can't tell: be conservative
+            finally
+            {
+                if (procs != null)
+                    foreach (Process p in procs)
+                        try { p.Dispose(); } catch { }
+            }
+        }
+
+        // Called from the UI thread on every snapshot.
+        public static void Pump()
         {
             try
             {
-                // A newer state supersedes an in-flight apply; hysteresis keeps
-                // transitions many seconds apart so this is rare.
-                if (_proc != null && !_proc.HasExited)
+                if (_pendingArgs == null || Suppressed)
+                    return;
+                if (_proc != null)
                 {
-                    try { _proc.Kill(); } catch { }
+                    if (!_proc.HasExited)
+                        return; // never interrupt or overlap a running detection
+                    try { _proc.Dispose(); } catch { }
+                    _proc = null;
                 }
+                if (_launchedOnce && Clock.Ms - _lastLaunchMs < MinLaunchGapSeconds * 1000L)
+                    return;
+                if (OpenRgbRunning())
+                    return; // someone else's detection is in flight; keep pending
+
+                string args = _pendingArgs;
+                _pendingArgs = null;
+                _lastLaunchMs = Clock.Ms; // also throttles failed launches
+                _launchedOnce = true;
+                Log.Append("rgb.log", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                    " launch args=[" + args + "] " + Context, true);
                 ProcessStartInfo psi = new ProcessStartInfo(ExePath, args);
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -545,7 +855,45 @@ namespace TempMonitor
         // band change only steps down after the temp falls RgbHyst below the
         // boundary, so a temp sitting on a boundary can't flap the color.
         private int _rgbBand = -1; // -1 = nothing applied yet
-        private const int RgbHyst = 3;
+        private const int RgbHyst = 5;
+        // Bands are decided from an EMA of each temp (alpha 0.15 per ~2 s
+        // sample, ~12 s time constant) and a new band must persist for
+        // RgbConfirmSnapshots consecutive snapshots before it is applied.
+        private const float EmaAlpha = 0.15f;
+        private const int RgbConfirmSnapshots = 3;
+        private float _cpuEma, _gpuEma;
+        private bool _hasCpuEma, _hasGpuEma;
+        private int _pendBand = -1;
+        private int _pendCount;
+
+        // Fan-stop alarm (see ApplySnapshot). GPU fan names seen spinning are
+        // remembered so a fan that goes missing counts as 0.
+        private sealed class FanAlarm
+        {
+            public int Count;
+            public bool Active;
+            public bool Armed = true;
+            public long ClearSinceMs = -1; // monotonic; -1 = not clear yet
+            public long BadSinceMs = -1;   // monotonic; -1 = not currently bad
+        }
+        private readonly FanAlarm _cpuFan = new FanAlarm();
+        private readonly FanAlarm _gpuFan = new FanAlarm();
+        private readonly FanTracker _fanTracker = new FanTracker(SensorReader.KnownFans);
+        private readonly List<string> _gpuSeen = new List<string>();
+        private List<KeyValuePair<string, int>> _fanView = new List<KeyValuePair<string, int>>();
+        private long _lastFanLogMs;
+        private bool _fanLogged;
+
+        // Watchdog: a hung or starved sensor thread would otherwise leave the
+        // overlay frozen on its last (possibly healthy-looking) values.
+        private const int StallSnapshotMs = 20000;
+        private const int StallMbMs = 45000;
+        private readonly System.Windows.Forms.Timer _watchdog = new System.Windows.Forms.Timer();
+        private long _lastSnapMs;
+        private long _mbAdvMs;
+        private int _watchSeq;
+        private bool _stalled;
+        private float? _lastCpuTemp;
         private static readonly string[] RgbBandColors = { "0000FF", "00FF00", "FFFF00", "FF0000" };
 
         private static readonly Color ColOk = Color.FromArgb(235, 235, 235);
@@ -560,6 +908,8 @@ namespace TempMonitor
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("gdi32.dll")]
         private static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr h);
 
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private const uint SWP_NOMOVE = 0x2, SWP_NOSIZE = 0x1, SWP_NOACTIVATE = 0x10;
@@ -567,6 +917,8 @@ namespace TempMonitor
         public OverlayForm()
         {
             _config = new Config();
+            _config.RemoveBadFanMax();
+            _config.Save();
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -608,6 +960,9 @@ namespace TempMonitor
             _tray.DoubleClick += delegate { Visible = true; AssertTopMost(); };
 
             _startupItem.Checked = StartupTask.Exists();
+            // Repairs tasks registered by older builds with schtasks' 72 h limit.
+            if (_startupItem.Checked)
+                ThreadPool.QueueUserWorkItem(delegate { StartupTask.FixSettings(); });
 
             // First run: enable start-with-Windows by default (user can untick it).
             if (_config.GetInt("startupset", 0) == 0)
@@ -630,6 +985,11 @@ namespace TempMonitor
                 }
                 catch { }
             };
+            _lastSnapMs = Clock.Ms;
+            _mbAdvMs = _lastSnapMs;
+            _watchdog.Interval = 5000;
+            _watchdog.Tick += delegate { WatchdogTick(); };
+            _watchdog.Start();
             _reader.Start();
         }
 
@@ -653,6 +1013,18 @@ namespace TempMonitor
         private void ApplySnapshot(Snapshot s)
         {
             _snap = s;
+
+            long nowMs = Clock.Ms;
+            _lastSnapMs = nowMs;
+            bool mbAdvanced = s.MbSeq > _watchSeq;
+            if (s.MbSeq != _watchSeq)
+            {
+                _watchSeq = s.MbSeq;
+                _mbAdvMs = nowMs;
+            }
+            _stalled = StalledNow();
+            if (s.CpuTemp.HasValue)
+                _lastCpuTemp = s.CpuTemp.Value;
 
             foreach (KeyValuePair<string, int> fan in s.Fans)
             {
@@ -694,31 +1066,282 @@ namespace TempMonitor
                 ShowAlert(msg.ToString().TrimEnd());
             }
 
+            {
+                if (s.CpuTemp.HasValue)
+                {
+                    _cpuEma = _hasCpuEma ? _cpuEma + EmaAlpha * (s.CpuTemp.Value - _cpuEma) : s.CpuTemp.Value;
+                    _hasCpuEma = true;
+                }
+                if (s.GpuTemp.HasValue)
+                {
+                    _gpuEma = _hasGpuEma ? _gpuEma + EmaAlpha * (s.GpuTemp.Value - _gpuEma) : s.GpuTemp.Value;
+                    _hasGpuEma = true;
+                }
+                RgbControl.Context = string.Format(CultureInfo.InvariantCulture, "cpuEma={0} gpuEma={1}",
+                    _hasCpuEma ? _cpuEma.ToString("0.0", CultureInfo.InvariantCulture) : "--",
+                    _hasGpuEma ? _gpuEma.ToString("0.0", CultureInfo.InvariantCulture) : "--");
+
+                bool badRead = UpdateFans(s, mbAdvanced);
+                LogFans(s, badRead);
+            }
+
             if (_rgbItem != null && _rgbItem.Checked && s.Error == null &&
                 (s.CpuTemp.HasValue || s.GpuTemp.HasValue))
             {
+                float? ce = _hasCpuEma ? (float?)_cpuEma : null;
+                float? ge = _hasGpuEma ? (float?)_gpuEma : null;
                 int[] cb = ParseBands("rgbcpubands", "50,60,72");
                 int[] gb = ParseBands("rgbgpubands", "45,55,70");
-                int candUp = Math.Max(BandOf(s.CpuTemp, cb, 0), BandOf(s.GpuTemp, gb, 0));
-                int candDown = Math.Max(BandOf(s.CpuTemp, cb, RgbHyst), BandOf(s.GpuTemp, gb, RgbHyst));
+                int candUp = Math.Max(BandOf(ce, cb, 0), BandOf(ge, gb, 0));
+                int candDown = Math.Max(BandOf(ce, cb, RgbHyst), BandOf(ge, gb, RgbHyst));
                 int band = _rgbBand;
                 if (_rgbBand < 0)
                     band = candUp;          // first reading after start/enable
                 else if (candUp > _rgbBand)
-                    band = candUp;          // heating: react immediately
+                    band = candUp;          // heating
                 else if (candDown < _rgbBand)
                     band = candDown;        // cooling: only after clearing hysteresis
-                if (band != _rgbBand)
+                if (band == _rgbBand)
                 {
-                    RgbControl.ApplyColor(RgbBandColors[band]);
-                    _rgbBand = band;
+                    _pendBand = -1;
+                    _pendCount = 0;
+                }
+                else
+                {
+                    if (band == _pendBand)
+                        _pendCount++;
+                    else
+                    {
+                        _pendBand = band;
+                        _pendCount = 1;
+                    }
+                    if (_pendCount >= RgbConfirmSnapshots)
+                    {
+                        RgbControl.ApplyColor(RgbBandColors[band]);
+                        _rgbBand = band;
+                        _pendBand = -1;
+                        _pendCount = 0;
+                    }
                 }
             }
+
+            RgbControl.Pump(); // launches any pending OpenRGB request once it is allowed
 
             _tray.Text = BuildTrayText(s);
             Resize2Content();
             Invalidate();
             AssertTopMost();
+        }
+
+        private static bool IsGpuFan(string name)
+        {
+            return name.StartsWith("GPU", StringComparison.Ordinal);
+        }
+
+        // Builds the raw fan list (a known motherboard fan or remembered GPU fan
+        // without a reading is 0), feeds the display hold and runs the fan-stop
+        // alarms. Returns true if a new refresh had a bad known fan.
+        private bool UpdateFans(Snapshot s, bool mbAdvanced)
+        {
+            List<KeyValuePair<string, int>> mb = new List<KeyValuePair<string, int>>();
+            List<KeyValuePair<string, int>> gpu = new List<KeyValuePair<string, int>>();
+            foreach (KeyValuePair<string, int> fan in s.Fans)
+            {
+                if (IsGpuFan(fan.Key))
+                {
+                    gpu.Add(fan);
+                    if (fan.Value > 0 && !_gpuSeen.Contains(fan.Key))
+                        _gpuSeen.Add(fan.Key);
+                }
+            }
+            if (mbAdvanced)
+                _fanTracker.Update(s.Fans, s.MbZero, Clock.Ms);
+            bool badRead = false;
+            foreach (string name in SensorReader.KnownFans)
+            {
+                int rpm = 0;
+                foreach (KeyValuePair<string, int> fan in s.Fans)
+                    if (fan.Key == name) { rpm = fan.Value; break; }
+                mb.Add(new KeyValuePair<string, int>(name, rpm));
+                if (rpm <= 0 && mbAdvanced)
+                    badRead = true;
+            }
+            AddMissing(gpu, _gpuSeen);
+            List<KeyValuePair<string, int>> view = new List<KeyValuePair<string, int>>(mb);
+            view.AddRange(gpu);
+            _fanView = view;
+
+            long now = Clock.Ms;
+            StringBuilder msg = new StringBuilder();
+
+            // GPU side: hot and every GPU fan at 0 (a remembered fan that went
+            // missing counts as 0) for ~10 s, at least 2 evaluations.
+            bool gpuAllZero = gpu.Count > 0;
+            foreach (KeyValuePair<string, int> g in gpu)
+                if (g.Value > 0) gpuAllZero = false;
+            bool gpuBad = s.GpuTemp.HasValue && s.GpuTemp.Value >= 70f && gpuAllZero;
+            if (StepAlarm(_gpuFan, gpuBad, now, 10000, 2))
+            {
+                StringBuilder names = new StringBuilder();
+                foreach (KeyValuePair<string, int> g in gpu)
+                    names.Append(names.Length > 0 ? ", " : "").Append(g.Key);
+                msg.AppendLine(string.Format("GPU fans stopped (0 rpm) at {0:0}°C: {1}", s.GpuTemp.Value, names));
+            }
+
+            // CPU side: hot and the AIO pump (which also covers every fan being
+            // stopped) at 0/missing for ~30 s, judged on the latest raw reading,
+            // never the held one. A failed motherboard refresh yields an empty
+            // list, i.e. everything missing. Skipped until the first refresh has
+            // completed.
+            if (s.MbSeq > 0)
+            {
+                int pump = 0;
+                foreach (KeyValuePair<string, int> m in mb)
+                    if (m.Key == "AIO Pump") pump = m.Value;
+                bool cpuBad = s.CpuTemp.HasValue && s.CpuTemp.Value >= 75f && pump <= 0;
+                if (StepAlarm(_cpuFan, cpuBad, now, 30000, 2))
+                {
+                    StringBuilder names = new StringBuilder();
+                    foreach (KeyValuePair<string, int> m in mb)
+                        if (m.Value <= 0)
+                            names.Append(names.Length > 0 ? ", " : "").Append(m.Key);
+                    msg.AppendLine(string.Format("CPU fans stopped (0 rpm) at {0:0}°C: {1}", s.CpuTemp.Value, names));
+                }
+            }
+            else
+            {
+                StepAlarm(_cpuFan, false, now, 30000, 2);
+            }
+
+            RgbControl.Suppressed = _cpuFan.Active || _gpuFan.Active || _stalled;
+
+            if (msg.Length > 0)
+            {
+                string text = msg.ToString().TrimEnd();
+                Log.Append("fanalert.log", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " +
+                    text.Replace(Environment.NewLine, " | "), true);
+                if (_popupItem.Checked)
+                    ShowAlert(text);
+            }
+            return badRead;
+        }
+
+        private static void AddMissing(List<KeyValuePair<string, int>> list, List<string> remembered)
+        {
+            foreach (string name in remembered)
+            {
+                bool present = false;
+                foreach (KeyValuePair<string, int> f in list)
+                    if (f.Key == name) { present = true; break; }
+                if (!present)
+                    list.Add(new KeyValuePair<string, int>(name, 0));
+            }
+        }
+
+        // Advances an alarm by one evaluation. It becomes active once the bad
+        // condition has held for needMs of monotonic time over at least
+        // needCount evaluations. Returns true when it newly fires; it re-arms
+        // after being clear for 60 s.
+        private static bool StepAlarm(FanAlarm a, bool bad, long now, long needMs, int needCount)
+        {
+            if (bad)
+            {
+                if (a.BadSinceMs < 0) a.BadSinceMs = now;
+                a.Count++;
+            }
+            else
+            {
+                a.BadSinceMs = -1;
+                a.Count = 0;
+            }
+            a.Active = bad && a.Count >= needCount && now - a.BadSinceMs >= needMs;
+            if (a.Active)
+            {
+                a.ClearSinceMs = -1;
+                if (a.Armed)
+                {
+                    a.Armed = false;
+                    return true;
+                }
+                return false;
+            }
+            if (a.ClearSinceMs < 0)
+                a.ClearSinceMs = now;
+            else if (!a.Armed && now - a.ClearSinceMs >= 60000)
+                a.Armed = true;
+            return false;
+        }
+
+        private bool StalledNow()
+        {
+            long now = Clock.Ms;
+            return now - _lastSnapMs >= StallSnapshotMs || now - _mbAdvMs >= StallMbMs;
+        }
+
+        private void WatchdogTick()
+        {
+            try
+            {
+                if (_snap == null)
+                    return; // still initialising; the sensor library can be slow to open
+                bool stalled = StalledNow();
+                long now = Clock.Ms;
+                if (stalled && !_stalled)
+                {
+                    _stalled = true;
+                    string cpu = _lastCpuTemp.HasValue ? string.Format("{0:0}°C", _lastCpuTemp.Value) : "unknown";
+                    string text = "Sensor reads stalled; fan state unknown. Last known CPU temp " + cpu + ".";
+                    Log.Append("fanalert.log", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + text +
+                        " (no snapshot for " + ((now - _lastSnapMs) / 1000) + " s, no motherboard refresh for " +
+                        ((now - _mbAdvMs) / 1000) + " s)", true);
+                    if (_popupItem.Checked)
+                        ShowAlert(text);
+                }
+                else if (!stalled && _stalled)
+                {
+                    _stalled = false;
+                    Log.Append("fanalert.log", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " sensor reads recovered", true);
+                }
+                RgbControl.Suppressed = _stalled || _cpuFan.Active || _gpuFan.Active;
+                Invalidate();
+            }
+            catch { }
+        }
+
+        // Rolling evidence log: one line every 30 s of raw values, plus one at
+        // once for every bad motherboard read (which leaves the 30 s cadence be).
+        private void LogFans(Snapshot s, bool badRead)
+        {
+            bool due = !_fanLogged || Clock.Ms - _lastFanLogMs >= 30000;
+            if (!due && !badRead)
+                return;
+            if (due)
+            {
+                _lastFanLogMs = Clock.Ms;
+                _fanLogged = true;
+            }
+            try
+            {
+                CultureInfo ic = CultureInfo.InvariantCulture;
+                StringBuilder sb = new StringBuilder();
+                sb.Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", ic));
+                sb.Append(" cpu=").Append(s.CpuTemp.HasValue ? s.CpuTemp.Value.ToString("0.0", ic) : "--");
+                sb.Append(" gpu=").Append(s.GpuTemp.HasValue ? s.GpuTemp.Value.ToString("0.0", ic) : "--");
+                sb.Append(" cpuEma=").Append(_hasCpuEma ? _cpuEma.ToString("0.0", ic) : "--");
+                sb.Append(" gpuEma=").Append(_hasGpuEma ? _gpuEma.ToString("0.0", ic) : "--");
+                sb.Append(" cpuLoad=").Append(s.CpuLoad.HasValue ? s.CpuLoad.Value.ToString("0", ic) : "--");
+                sb.Append(" gpuLoad=").Append(s.GpuLoad.HasValue ? s.GpuLoad.Value.ToString("0", ic) : "--");
+                if (s.MbFailed)
+                    sb.Append(" mbrefresh=fail");
+                if (s.Error != null)
+                    sb.Append(" err=").Append(s.Error.Replace("\r", " ").Replace("\n", " "));
+                foreach (KeyValuePair<string, int> f in _fanView)
+                    sb.Append(" | ").Append(f.Key).Append("=").Append(f.Value.ToString(ic));
+                if (badRead)
+                    sb.Append(" | badread raw=").Append(s.MbRaw);
+                Log.Append("fanlog.txt", sb.ToString(), true);
+            }
+            catch { }
         }
 
         private static string BuildTrayText(Snapshot s)
@@ -766,16 +1389,43 @@ namespace TempMonitor
                 rows.Add(new object[] { "RAM", ram, ColOk, _bigFont });
             }
 
-            foreach (KeyValuePair<string, int> fan in s.Fans)
+            foreach (FanTracker.FanRow fan in _fanTracker.View(Clock.Ms))
             {
-                string val = string.Format("{0} rpm", fan.Value);
-                int max = _config.GetInt("fanmax." + fan.Key, 0);
-                if (max > 0 && fan.Value > 0)
-                    val += string.Format("  {0:0}%", Math.Min(100, fan.Value * 100 / max));
-                rows.Add(new object[] { fan.Key, val, ColDim, _smallFont });
+                if (fan.State == FanTracker.FanState.Stopped)
+                    rows.Add(new object[] { fan.Name, "0 rpm  " + FanTracker.FormatTimer(fan.ZeroMs), ColHot, _smallFont });
+                else if (fan.State == FanTracker.FanState.Checking)
+                    rows.Add(new object[] { fan.Name, fan.Rpm < 0 ? "--" : fan.Rpm + " rpm ?", ColDim, _smallFont });
+                else
+                    rows.Add(new object[] { fan.Name, FanText(fan.Name, fan.Rpm), ColDim, _smallFont });
+            }
+            foreach (KeyValuePair<string, int> fan in _fanView)
+            {
+                if (!IsGpuFan(fan.Key))
+                    continue;
+                // A 0 rpm GPU fan is red only when the GPU fan alarm is active
+                // (idle semi-passive is normal).
+                bool stopped = fan.Value <= 0 && _gpuFan.Active;
+                rows.Add(new object[] { fan.Key, FanText(fan.Key, fan.Value), stopped ? ColHot : ColDim, _smallFont });
+            }
+
+            if (_stalled)
+            {
+                foreach (object[] r in rows)
+                    r[2] = ColDim;
+                rows.Insert(0, new object[] { "(stale)",
+                    string.Format("no data {0} s", (Clock.Ms - _lastSnapMs) / 1000), ColHot, _smallFont });
             }
 
             return rows;
+        }
+
+        private string FanText(string name, int rpm)
+        {
+            string val = string.Format("{0} rpm", rpm);
+            int max = _config.GetInt("fanmax." + name, 0);
+            if (max > 0 && rpm > 0)
+                val += string.Format("  {0:0}%", Math.Min(100, rpm * 100 / max));
+            return val;
         }
 
         private static string TempLoadText(float? temp, float? load)
@@ -814,7 +1464,10 @@ namespace TempMonitor
         private void ApplyRoundCorners()
         {
             IntPtr rgn = CreateRoundRectRgn(0, 0, Width + 1, Height + 1, 12, 12);
-            Region = System.Drawing.Region.FromHrgn(rgn);
+            // FromHrgn copies the region, so the HRGN is still ours to free; leaking
+            // it exhausts the process GDI handle quota after a few days.
+            try { Region = System.Drawing.Region.FromHrgn(rgn); }
+            finally { DeleteObject(rgn); }
         }
 
         protected override void OnResize(EventArgs e)
@@ -947,8 +1600,13 @@ namespace TempMonitor
             _config.Set("rgb", _rgbItem.Checked ? 1 : 0);
             _config.Save();
             if (!_rgbItem.Checked)
+            {
+                RgbControl.ClearPending(); // a queued band color must not outlive the toggle
                 RgbControl.ApplyProfile(_config.GetString("rgbprofile", "normal")); // hand the LEDs back to the saved look
+            }
             _rgbBand = -1;
+            _pendBand = -1;
+            _pendCount = 0;
         }
 
         private int[] ParseBands(string key, string fallback)
@@ -1010,26 +1668,18 @@ namespace TempMonitor
 
         private static Icon MakeTrayIcon()
         {
-            Bitmap b = new Bitmap(16, 16);
-            using (Graphics g = Graphics.FromImage(b))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using (Brush stem = new SolidBrush(Color.FromArgb(230, 90, 60)))
-                {
-                    g.FillRectangle(stem, 6, 1, 4, 9);
-                    g.FillEllipse(stem, 3, 8, 10, 7);
-                }
-                using (Pen p = new Pen(Color.White, 1f))
-                    g.DrawEllipse(p, 3, 8, 10, 7);
-            }
-            return Icon.FromHandle(b.GetHicon());
+            // Embedded via /resource so the tray gets the hand-tuned small frame
+            // rather than a downscaled 32 px one.
+            using (Stream s = typeof(OverlayForm).Assembly.GetManifestResourceStream("helios.ico"))
+                return s == null ? SystemIcons.Application : new Icon(s, System.Windows.Forms.SystemInformation.SmallIconSize);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             if (_fanMaxDirty)
                 _config.Save();
+            _watchdog.Stop();
+            _watchdog.Dispose();
             _reader.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
@@ -1091,6 +1741,7 @@ namespace TempMonitor
     internal sealed class AlertForm : Form
     {
         private readonly Label _label;
+        private readonly Button _ok;
         private readonly System.Windows.Forms.Timer _autoClose;
 
         public AlertForm()
@@ -1128,6 +1779,7 @@ namespace TempMonitor
             inner.Controls.Add(_label);
 
             Button ok = new Button();
+            _ok = ok;
             ok.Text = "Dismiss";
             ok.ForeColor = Color.White;
             ok.FlatStyle = FlatStyle.Flat;
@@ -1142,7 +1794,24 @@ namespace TempMonitor
 
         public void Present(string message, Screen screen)
         {
-            _label.Text = message;
+            // A warning already on screen keeps its text; a new one is appended
+            // so simultaneous alerts (temperature + fan) are all visible.
+            if (Visible && _label.Text.Length > 0)
+            {
+                if (_label.Text.IndexOf(message, StringComparison.Ordinal) < 0)
+                {
+                    string[] lines = (_label.Text + "\n" + message).Split('\n');
+                    int keep = Math.Min(lines.Length, 8);
+                    _label.Text = string.Join("\n", lines, lines.Length - keep, keep);
+                }
+            }
+            else
+                _label.Text = message;
+            int count = _label.Text.Split('\n').Length;
+            int labelH = Math.Max(48, count * 20 + 4);
+            _label.Height = labelH;
+            _ok.Top = 36 + labelH + 4;
+            Height = _ok.Top + 32;
             Rectangle wa = screen.WorkingArea;
             Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + wa.Height / 5);
             _autoClose.Stop();
@@ -1193,9 +1862,33 @@ namespace TempMonitor
         {
             string exe = Application.ExecutablePath;
             string user = Environment.UserDomainName + "\\" + Environment.UserName;
-            return RunSchtasks("/Create /F /TN \"" + TaskName + "\" /SC ONLOGON /RL HIGHEST /IT" +
-                               " /RU \"" + user + "\"" +
-                               " /TR \"\\\"" + exe + "\\\"\"") == 0;
+            bool ok = RunSchtasks("/Create /F /TN \"" + TaskName + "\" /SC ONLOGON /RL HIGHEST /IT" +
+                                  " /RU \"" + user + "\"" +
+                                  " /TR \"\\\"" + exe + "\\\"\"") == 0;
+            if (ok)
+                FixSettings();
+            return ok;
+        }
+
+        // schtasks /Create gives the task a 72 h execution limit (the clock keeps
+        // running through sleep) plus stop-on-battery; Task Scheduler then kills
+        // the overlay after a few days up. schtasks can't change those settings,
+        // so go through the ScheduledTasks PowerShell module. Needs elevation.
+        public static void FixSettings()
+        {
+            string ps = "$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0)" +
+                        " -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew;" +
+                        " Set-ScheduledTask -TaskName '" + TaskName + "' -Settings $s";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -NonInteractive -Command \"" + ps + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (Process p = Process.Start(psi))
+                    p.WaitForExit(15000);
+            }
+            catch { }
         }
 
         public static bool Remove()
