@@ -9,6 +9,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Media;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -302,6 +303,74 @@ namespace TempMonitor
         }
     }
 
+    // ------------------------------------------------------- case fan alert
+    // The chip has stopped the case fan header by itself at normal
+    // temperatures while everything else ran, which the hot-CPU alarm misses.
+    internal static class CaseFanRule
+    {
+        public const long AlertMs = 30000;
+
+        // True when the case fans alone are stopped. If the CPU fan or the pump
+        // is stopped too it is a chip read fault, not this.
+        public static bool Stopped(List<FanTracker.FanRow> rows)
+        {
+            bool caseStopped = false, cpuOk = false, pumpOk = false;
+            foreach (FanTracker.FanRow r in rows)
+            {
+                bool stopped = r.State == FanTracker.FanState.Stopped;
+                if (r.Name == "Case Fans")
+                    caseStopped = stopped && r.ZeroMs >= AlertMs;
+                else if (r.Name == "CPU Fan")
+                    cpuOk = !stopped;
+                else if (r.Name == "AIO Pump")
+                    pumpOk = !stopped;
+            }
+            return caseStopped && cpuOk && pumpOk;
+        }
+    }
+
+    // Formats and compares the chip register snapshots written to fanregs.log.
+    internal static class ChipDump
+    {
+        // Rows of 16 registers starting at multiples of 16: "0800: 01 20 ...".
+        public static string FormatRows(SortedDictionary<int, byte> regs)
+        {
+            List<string> rows = new List<string>();
+            int last = -1;
+            foreach (int addr in regs.Keys)
+            {
+                int start = addr & ~15;
+                if (start == last)
+                    continue;
+                last = start;
+                StringBuilder sb = new StringBuilder(start.ToString("X4", CultureInfo.InvariantCulture)).Append(':');
+                for (int i = 0; i < 16; i++)
+                {
+                    byte v;
+                    sb.Append(' ').Append(regs.TryGetValue(start + i, out v)
+                        ? v.ToString("X2", CultureInfo.InvariantCulture) : "--");
+                }
+                rows.Add(sb.ToString());
+            }
+            return string.Join(Environment.NewLine, rows.ToArray());
+        }
+
+        // "0x800 01->00, 0x809 64->00" or "none", over addresses in both.
+        public static string Diff(SortedDictionary<int, byte> before, SortedDictionary<int, byte> after)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<int, byte> kv in before)
+            {
+                byte v;
+                if (!after.TryGetValue(kv.Key, out v) || v == kv.Value)
+                    continue;
+                sb.Append(sb.Length > 0 ? ", " : "").AppendFormat(CultureInfo.InvariantCulture,
+                    "0x{0:X3} {1:X2}->{2:X2}", kv.Key, kv.Value, v);
+            }
+            return sb.Length > 0 ? sb.ToString() : "none";
+        }
+    }
+
     // ---------------------------------------------------------- sensor loop
     internal sealed class SensorReader : IDisposable
     {
@@ -318,6 +387,18 @@ namespace TempMonitor
         private volatile bool _mbFailed;
         private volatile string _mbRaw;
         private volatile List<string> _mbZero = new List<string>();
+
+        // Chip register dumps asked for by the overlay, served by the sensor
+        // thread. The queue is locked; the baseline is sensor thread only.
+        private sealed class DumpRequest
+        {
+            public string Reason;
+            public int Attempts;
+        }
+        private const int MaxDumpQueue = 4;
+        private const int MaxDumpAttempts = 3;
+        private readonly Queue<DumpRequest> _dumps = new Queue<DumpRequest>();
+        private SortedDictionary<int, byte> _baseline;
 
         // The motherboard fans actually fitted, in display order.
         public static readonly string[] KnownFans = { "CPU Fan", "CPU Opt Fan", "Case Fans", "AIO Pump" };
@@ -353,6 +434,18 @@ namespace TempMonitor
         public void Start()
         {
             _thread.Start();
+        }
+
+        public void RequestChipDump(string reason)
+        {
+            lock (_dumps)
+            {
+                if (_dumps.Count >= MaxDumpQueue)
+                    return;
+                DumpRequest r = new DumpRequest();
+                r.Reason = reason;
+                _dumps.Enqueue(r);
+            }
         }
 
         private void Run()
@@ -561,11 +654,128 @@ namespace TempMonitor
                 _mbZero = new List<string>();
                 _mbSeq++;
             }
+            if (!_mbFailed)
+                ServeChipDump(mini);
             // Deliberately NOT calling mini.Close(): the library's kernel-driver
             // layer is a process-wide singleton and Close() tears it down for the
             // long-lived main instance too (CPU reads start throwing). Abandoned
             // instances hold no unmanaged per-instance state and are GC'd.
             GC.KeepAlive(mini);
+        }
+
+        // Serves at most one queued dump per refresh, to keep chip traffic low.
+        // Never throws: a failed dump must not disturb the fan readings.
+        private void ServeChipDump(Computer mini)
+        {
+            try
+            {
+                DumpRequest request;
+                lock (_dumps)
+                {
+                    if (_dumps.Count == 0)
+                        return;
+                    request = _dumps.Peek();
+                }
+                request.Attempts++;
+                string error;
+                try { error = WriteChipDump(mini, request.Reason); }
+                catch (Exception ex) { error = ex.Message; }
+                if (error != null && request.Attempts < MaxDumpAttempts)
+                    return;
+                lock (_dumps)
+                    _dumps.Dequeue();
+                if (error != null)
+                    Log.Append("fanregs.log", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + request.Reason +
+                        " dump failed " + MaxDumpAttempts + " times: " + error, true);
+            }
+            catch { }
+        }
+
+        // Reads the fan registers under the ISA bus mutex and logs them. Only
+        // reads: no chip setting is ever changed. Returns null on success, else
+        // why nothing was logged.
+        private string WriteChipDump(Computer mini, string reason)
+        {
+            Func<ushort, byte> readByte = FindChipReader(mini);
+            if (readByte == null)
+                return "NCT6701D not found";
+
+            Type mutexes = typeof(Computer).Assembly.GetType("LibreHardwareMonitor.Hardware.Mutexes", true);
+            BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            MethodInfo wait = mutexes.GetMethod("WaitIsaBus", flags);
+            MethodInfo release = mutexes.GetMethod("ReleaseIsaBus", flags);
+            if (!(bool)wait.Invoke(null, new object[] { 500 }))
+                return "ISA bus mutex busy";
+
+            SortedDictionary<int, byte> regs = new SortedDictionary<int, byte>();
+            int vendor;
+            try
+            {
+                vendor = VendorId(readByte);
+                if (vendor == 0 || vendor == 0xFFFF)
+                    return "vendor ID check failed: 0x" + vendor.ToString("X4");
+                ReadRegisters(readByte, regs, 0x800, 0x87F); // case fans
+                ReadRegisters(readByte, regs, 0x200, 0x27F); // CPU fan, to compare
+                ReadRegisters(readByte, regs, 0x073, 0x07F); // temperatures
+                int after = VendorId(readByte);
+                if (after != vendor)
+                    return "vendor ID changed during the read: 0x" + after.ToString("X4");
+            }
+            finally
+            {
+                release.Invoke(null, null);
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append(' ').Append(reason)
+                .Append(" vendor=0x").Append(vendor.ToString("X4"));
+            sb.Append(Environment.NewLine).Append(ChipDump.FormatRows(regs));
+            if (reason == "baseline")
+                _baseline = regs;
+            else
+                sb.Append(Environment.NewLine).Append(_baseline == null ? "no baseline this run"
+                    : "changed since baseline: " + ChipDump.Diff(_baseline, regs));
+            Log.Append("fanregs.log", sb.ToString(), true);
+            return null;
+        }
+
+        private static int VendorId(Func<ushort, byte> readByte)
+        {
+            return (readByte(0x804F) << 8) | readByte(0x004F);
+        }
+
+        private static void ReadRegisters(Func<ushort, byte> readByte, SortedDictionary<int, byte> regs,
+            int first, int last)
+        {
+            for (int addr = first; addr <= last; addr++)
+                regs[addr] = readByte((ushort)addr);
+        }
+
+        // The library's own register read method for the SuperIO chip, or null.
+        private static Func<ushort, byte> FindChipReader(Computer computer)
+        {
+            BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (IHardware hw in computer.Hardware)
+            {
+                List<IHardware> all = new List<IHardware>();
+                all.Add(hw);
+                all.AddRange(hw.SubHardware);
+                foreach (IHardware h in all)
+                {
+                    if (h.GetType().FullName != "LibreHardwareMonitor.Hardware.Motherboard.SuperIOHardware")
+                        continue;
+                    FieldInfo field = h.GetType().GetField("_superIO", flags);
+                    object io = field == null ? null : field.GetValue(h);
+                    if (io == null || io.GetType().FullName != "LibreHardwareMonitor.Hardware.Motherboard.Lpc.Nct677X")
+                        continue;
+                    PropertyInfo name = io.GetType().GetProperty("Chip", flags);
+                    if (name == null || name.GetValue(io, null).ToString() != "NCT6701D")
+                        continue;
+                    return (Func<ushort, byte>)Delegate.CreateDelegate(typeof(Func<ushort, byte>), io,
+                        io.GetType().GetMethod("ReadByte", flags, null, new Type[] { typeof(ushort) }, null));
+                }
+            }
+            return null;
         }
 
         private static void CollectFansInto(IHardware hw, List<KeyValuePair<string, int>> fans,
@@ -878,6 +1088,9 @@ namespace TempMonitor
         }
         private readonly FanAlarm _cpuFan = new FanAlarm();
         private readonly FanAlarm _gpuFan = new FanAlarm();
+        private readonly FanAlarm _caseFan = new FanAlarm();
+        private bool _baselineRequested;
+        private bool _stopDumped; // a "stopped" dump is waiting for its "recovered"
         private readonly FanTracker _fanTracker = new FanTracker(SensorReader.KnownFans);
         private readonly List<string> _gpuSeen = new List<string>();
         private List<KeyValuePair<string, int>> _fanView = new List<KeyValuePair<string, int>>();
@@ -1215,6 +1428,18 @@ namespace TempMonitor
 
             RgbControl.Suppressed = _cpuFan.Active || _gpuFan.Active || _stalled;
 
+            // Case fans alone stopped, at any temperature.
+            List<FanTracker.FanRow> rows = _fanTracker.View(now);
+            if (StepAlarm(_caseFan, CaseFanRule.Stopped(rows), now, 0, 1))
+            {
+                msg.AppendLine("Case fans stopped (0 rpm)" +
+                    (s.CpuTemp.HasValue ? string.Format(", CPU {0:0}°C", s.CpuTemp.Value) : ""));
+                msg.AppendLine("Reboot to get them back. Avoid heavy load.");
+                _reader.RequestChipDump("stopped");
+                _stopDumped = true;
+            }
+            RequestFanDumps(rows, s.MbSeq);
+
             if (msg.Length > 0)
             {
                 string text = msg.ToString().TrimEnd();
@@ -1224,6 +1449,28 @@ namespace TempMonitor
                     ShowAlert(text);
             }
             return badRead;
+        }
+
+        // A healthy baseline once per run, and one dump when the case fans come
+        // back after a stop.
+        private void RequestFanDumps(List<FanTracker.FanRow> rows, int mbSeq)
+        {
+            bool allOk = true;
+            foreach (FanTracker.FanRow r in rows)
+            {
+                if (r.State != FanTracker.FanState.Ok)
+                    allOk = false;
+                else if (r.Name == "Case Fans" && _stopDumped)
+                {
+                    _reader.RequestChipDump("recovered");
+                    _stopDumped = false;
+                }
+            }
+            if (!_baselineRequested && allOk && mbSeq >= 6)
+            {
+                _reader.RequestChipDump("baseline");
+                _baselineRequested = true;
+            }
         }
 
         private static void AddMissing(List<KeyValuePair<string, int>> list, List<string> remembered)

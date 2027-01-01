@@ -31,6 +31,10 @@ install, no Electron. Measured cost: ~0.1 % of total CPU and ~75 MB RAM.
   (self-calibrating — maxes are learned and persisted). A motherboard fan turns
   red, with a timer, after a full minute without a valid reading, or after
   about 20 s if it alone reads 0
+- Case fan alert: if the case fans alone stay stopped for about 30 s, at any
+  temperature, a warning pops up once per episode. The fan chip's registers
+  are saved to `%APPDATA%\TempMonitor\fanregs.log`, with what changed since a
+  healthy reading, to help find the cause
 - Temperature alerts: overlay text turns red at the threshold, plus an
   optional topmost popup with sound — fired once per over-temp episode
   (re-arms 5 °C below the limit), not spammed
